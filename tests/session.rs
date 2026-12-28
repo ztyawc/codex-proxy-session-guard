@@ -29,7 +29,7 @@ impl Peer {
     }
 }
 
-async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
+async fn start(repair: bool, stage: Stage) -> (Peer, CallContext) {
     let exe = std::env::var_os("SESSION_GUARD_BIN")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_codex-proxy-session-guard").into());
     let mut host = Peer(
@@ -58,7 +58,7 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
     };
     let timeout_ms = ResolvedCallBudgets::resolve(&call_budgets)
         .unwrap()
-        .budget(Stage::Request)
+        .budget(stage)
         .as_millis()
         .try_into()
         .unwrap();
@@ -68,7 +68,7 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
         instance_id: "one".into(),
         generation: 1,
         incarnation: "run".into(),
-        stage: Stage::Request,
+        stage,
         timeout_ms,
         resource_stream: true,
         resource_scope_id: "run".into(),
@@ -77,6 +77,11 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
         account_id: None,
         credential_revision: None,
     };
+    (host, context)
+}
+
+async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
+    let (mut host, context) = start(repair, Stage::Request).await;
     let params = json!({"settings_sources":null,"settings":null,"client_key_id":"fixture","account_group_ids":[],"request_id":"r","mount":"request","operation":"generate","protocol":"openai","endpoint":path,"transport":transport,"account_relation":"unknown"});
     let mut body = json!({"input":[{"type":"custom_tool_call","id":"call_test","call_id":"call_test","input":"1","name":"exec"},{"type":"custom_tool_call_output","call_id":"call_test","output":"done"}]});
     host.send(Frame {
@@ -111,6 +116,33 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
                 method,
                 params,
             } => {
+                if method == "host.state.get" {
+                    assert_eq!(params, json!({"namespace":"statistics","key":"summary"}));
+                    host.send(Frame::control(Message::Result {
+                        id,
+                        result: json!({"record":null}),
+                    }))
+                    .await;
+                    continue;
+                }
+                if method == "host.state.put" {
+                    assert_eq!(params["value"]["total"]["checked"], 1);
+                    assert_eq!(params["value"]["total"]["repaired"], u64::from(repair));
+                    assert!(!params.to_string().contains("call_test"));
+                    let reply = if reject {
+                        Message::Error {
+                            id,
+                            error: PluginFault::new(ErrorCode::Upstream, "state unavailable"),
+                        }
+                    } else {
+                        Message::Result {
+                            id,
+                            result: json!({"version":1}),
+                        }
+                    };
+                    host.send(Frame::control(reply)).await;
+                    continue;
+                }
                 calls += 1;
                 assert_eq!(calls, 1);
                 assert_eq!(method, "host.middleware.next");
@@ -171,4 +203,78 @@ async fn observer_and_unrelated_traffic_pass_through() {
 #[tokio::test]
 async fn downstream_error_is_not_retried() {
     exchange(true, "http_json", "/v1/responses", true).await;
+}
+
+#[tokio::test]
+async fn rollback_requires_confirmation_and_successful_versioned_delete() {
+    for (confirm, deleted, expected) in [(false, true, 400), (true, false, 503), (true, true, 200)]
+    {
+        let (mut host, context) = start(true, Stage::Management).await;
+        let params = json!({
+            "method":"POST", "path":"session-guard/v1/prepare-rollback",
+            "query":"", "content_type":"application/json"
+        });
+        let payload = if confirm {
+            br#"{"confirm":"erase-statistics-for-0.1.0"}"#.to_vec()
+        } else {
+            br#"{"confirm":"no"}"#.to_vec()
+        };
+        host.send(Frame {
+            message: Message::Call {
+                id: 1,
+                context,
+                method: "management.handle".into(),
+                params,
+            },
+            payload,
+        })
+        .await;
+        let mut callbacks = 0;
+        loop {
+            let frame = host.recv().await;
+            match frame.message {
+                Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
+                Message::Resume { id, epoch } => {
+                    host.send(Frame::control(Message::Resumed { id, epoch }))
+                        .await;
+                }
+                Message::Callback {
+                    id,
+                    parent_id: 1,
+                    method,
+                    params,
+                } => {
+                    assert!(confirm);
+                    let result = match callbacks {
+                        0 => {
+                            assert_eq!(method, "host.state.get");
+                            assert_eq!(params, json!({"namespace":"statistics","key":"summary"}));
+                            json!({"record":{"schema_version":1,"version":17,"value":{}}})
+                        }
+                        1 => {
+                            assert_eq!(method, "host.state.delete");
+                            assert_eq!(
+                                params,
+                                json!({"namespace":"statistics","key":"summary","expected_version":17})
+                            );
+                            json!({"deleted":deleted})
+                        }
+                        _ => panic!("unexpected callback"),
+                    };
+                    callbacks += 1;
+                    host.send(Frame::control(Message::Result { id, result }))
+                        .await;
+                }
+                Message::Result { id: 1, result } => {
+                    assert_eq!(result["status"], expected);
+                    let body: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    assert_eq!(body["rollbackReady"] == true, expected == 200);
+                    break;
+                }
+                msg => panic!("unexpected {msg:?}"),
+            }
+        }
+        assert_eq!(callbacks, if confirm { 2 } else { 0 });
+        host.0.kill().await.unwrap();
+    }
 }

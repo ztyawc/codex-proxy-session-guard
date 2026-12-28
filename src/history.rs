@@ -13,23 +13,70 @@ pub(super) struct Scan {
     pub eligible: u64,
     pub skipped: u64,
     pub body: Option<Vec<u8>>,
+    pub fingerprints: Vec<u64>,
 }
 
 #[derive(Deserialize)]
 struct Document<'a> {
-    #[serde(borrow)]
-    input: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "read_input")]
+    input: Vec<&'a RawValue>,
 }
-
+// 直接读取 input 的元素，遇到第 32,769 个就停止，不为剩余元素分配索引。
+fn read_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<&'de RawValue>, D::Error> {
+    struct Bounded;
+    impl<'de> serde::de::Visitor<'de> for Bounded {
+        type Value = Vec<&'de RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("input")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(row) = seq.next_element::<&'de RawValue>()? {
+                if out.len() >= 32768 {
+                    return Err(serde::de::Error::custom("input limit"));
+                }
+                out.push(row);
+            }
+            Ok(out)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(vec![])
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(vec![])
+        }
+    }
+    d.deserialize_any(Bounded)
+}
+fn read_str(raw: &RawValue) -> Option<Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct S<'a>(#[serde(borrow)] Cow<'a, str>);
+    serde_json::from_str::<S>(raw.get()).ok().map(|s| s.0)
+}
+// status 缺失由 serde(default) 处理。显式 null 不等于已完成。
+fn status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Cow<'de, str>>, D::Error> {
+    Ok(Some(read_opt(d)?))
+}
+// 工具搜索等无关条目允许 call_id 为 null，不应中断整份历史的检查。
+fn read_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Cow<'de, str>, D::Error> {
+    #[derive(Deserialize)]
+    struct S<'a>(#[serde(borrow)] Cow<'a, str>);
+    Ok(Option::<S>::deserialize(d)?
+        .map(|s| s.0)
+        .unwrap_or_default())
+}
 #[derive(Deserialize)]
 struct Item<'a> {
     #[serde(default, rename = "type", borrow)]
     kind: Cow<'a, str>,
     #[serde(borrow)]
     id: Option<&'a RawValue>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "read_opt")]
     call_id: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "read_opt")]
     item_id: Cow<'a, str>,
     #[serde(borrow)]
     name: Option<&'a RawValue>,
@@ -39,7 +86,7 @@ struct Item<'a> {
     output: Option<&'a RawValue>,
     #[serde(borrow)]
     encrypted_content: Option<&'a RawValue>,
-    #[serde(borrow)]
+    #[serde(default, borrow, deserialize_with = "status")]
     status: Option<Cow<'a, str>>,
     #[serde(borrow)]
     caller: Option<Caller<'a>>,
@@ -62,12 +109,22 @@ struct Links {
 fn cut(body: &[u8], value: &RawValue) -> Option<Range<usize>> {
     let raw = value.get();
     let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-    let before = body
+    let key = body
         .get(..start)?
         .trim_ascii_end()
         .strip_suffix(b":")?
-        .trim_ascii_end()
-        .strip_suffix(br#""id""#)?;
+        .trim_ascii_end();
+    // serde 已将此成员解码为 id。它的两字符只可能是 ASCII 或各自的 Unicode 转义。
+    let before = if let Some(prefix) = key.strip_suffix(br#""id""#) {
+        prefix
+    } else {
+        let inner = key.strip_suffix(b"\"")?;
+        let open = inner.iter().rposition(|byte| *byte == b'"')?;
+        if serde_json::from_slice::<String>(&key[open..]).ok()? != "id" {
+            return None;
+        }
+        &key[..open]
+    };
     let end = start + raw.len();
     let prefix = before.trim_ascii_end();
     if prefix.ends_with(b",") {
@@ -80,28 +137,32 @@ fn cut(body: &[u8], value: &RawValue) -> Option<Range<usize>> {
     }
 }
 
-pub(super) fn inspect(body: &[u8], repair: bool) -> Option<Scan> {
+#[cfg(test)]
+fn inspect(body: &[u8], repair: bool) -> Option<Scan> {
+    inspect_scoped(body, repair, |_| 0)
+}
+
+pub(super) fn inspect_scoped(
+    body: &[u8],
+    repair: bool,
+    fingerprint: impl Fn(&str) -> u64,
+) -> Option<Scan> {
     let doc: Document = serde_json::from_slice(body).ok()?;
     let mut scan = Scan::default();
-    let Some(input) = doc.input.filter(|v| v.get().starts_with('[')) else {
-        return Some(scan);
-    };
-    // 限制单次分配，超大或异常的条目集合交由宿主原样处理
-    let raw: Vec<&RawValue> = serde_json::from_str(input.get()).ok()?;
-    if raw.len() > 32_768 {
-        return None;
-    }
+    let raw = doc.input;
     let mut ids = HashSet::new();
     let mut referenced = HashSet::new();
     let mut links = HashMap::<Cow<str>, Links>::new();
     let mut candidates = Vec::new();
     for (index, raw_item) in raw.iter().enumerate() {
+        if !raw_item.get().starts_with('{') {
+            return None;
+        }
         let item: Item = serde_json::from_str(raw_item.get()).ok()?;
-        let id = item
-            .id
-            .map(|raw| serde_json::from_str::<Cow<str>>(raw.get()))
-            .transpose()
-            .ok()?;
+        let id = match item.id {
+            Some(value) => Some(read_str(value)?),
+            None => None,
+        };
         if let Some(id) = id.as_ref()
             && !ids.insert(id.clone())
         {
@@ -155,13 +216,14 @@ pub(super) fn inspect(body: &[u8], repair: bool) -> Option<Scan> {
             && item.encrypted_content.is_none()
             && item
                 .name
-                .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                .and_then(read_str)
                 .is_some_and(|s| !s.trim().is_empty())
             && item.input.is_some_and(|v| v.get().starts_with('"'))
             && let Some(range) = cut(body, item.id?)
         {
             scan.eligible += 1;
             if repair {
+                scan.fingerprints.push(fingerprint(&id));
                 cuts.push(range);
             }
         } else {
@@ -235,18 +297,26 @@ mod tests {
             r#""input":"{\"id\":1}""#,
             r#""call_id":"call_1""#,
         ];
-        for i in 0..=fields.len() {
-            let mut row = fields.to_vec();
-            row.insert(i, r#""id"  :  "call_1""#);
-            let body = format!(
-                r#"{{ "large": 99999999999999999999999999, "input":[{{{}}},{{"type":"custom_tool_call_output","call_id":"call_1","output":[{{"type":"input_text","text":"好"}}]}}], "nested":{{"id":"call_1"}} }}"#,
-                row.join(",")
-            );
-            let expected = body.replace(&row.join(","), &fields.join(","));
-            assert_eq!(
-                inspect(body.as_bytes(), true).unwrap().body.unwrap(),
-                expected.as_bytes()
-            );
+        for key in [
+            r#""id""#,
+            r#""\u0069d""#,
+            r#""i\u0064""#,
+            r#""\u0069\u0064""#,
+        ] {
+            let member = format!(r#"{key}  :  "call_\u0031""#);
+            for i in 0..=fields.len() {
+                let mut row = fields.to_vec();
+                row.insert(i, &member);
+                let body = format!(
+                    r#"{{ "large": 99999999999999999999999999, "input":[{{{}}},{{"type":"custom_tool_call_output","call_id":"call_1","output":[{{"type":"input_text","text":"好"}}]}}], "nested":{{"id":"call_1"}} }}"#,
+                    row.join(",")
+                );
+                let expected = body.replace(&row.join(","), &fields.join(","));
+                assert_eq!(
+                    inspect(body.as_bytes(), true).unwrap().body.unwrap(),
+                    expected.as_bytes()
+                );
+            }
         }
     }
     #[test]
@@ -293,5 +363,72 @@ mod tests {
         ] {
             assert!(inspect(raw.as_bytes(), true).and_then(|s| s.body).is_none());
         }
+    }
+
+    #[test]
+    fn null_search_call_does_not_hide_paired_custom_call() {
+        let [a, b] = pair("call_a");
+        let search = json!({"type":"tool_search_call","arguments":{},"execution":"server","call_id":null,"id":"ts_demo"});
+        let mut items = vec![search, a, b];
+        let result = scan(items.clone(), true);
+        assert_eq!((result.eligible, result.skipped), (1, 0));
+        items[1].as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.body.unwrap()).unwrap()["input"],
+            json!(items)
+        );
+    }
+
+    #[test]
+    fn null_is_not_a_completed_status() {
+        for index in [0, 1] {
+            let mut items = pair("call_a");
+            items[index]["status"] = Value::Null;
+            let result = scan(items.into(), true);
+            assert!(result.body.is_none());
+            assert_eq!((result.eligible, result.skipped), (0, 1));
+        }
+    }
+
+    #[test]
+    fn duplicate_escaped_id_and_nullable_references_are_conservative() {
+        let [a, b] = pair("call_a");
+        let input = json!({"input":[a,b]}).to_string();
+        let dup = input.replacen(r#""id":"#, r#""\u0069d":"call_a","id":"#, 1);
+        assert!(inspect(dup.as_bytes(), true).is_none());
+        assert_eq!(
+            scan(
+                vec![
+                    a.clone(),
+                    b.clone(),
+                    json!({"type":"message","item_id":null})
+                ],
+                true
+            )
+            .eligible,
+            1
+        );
+        assert_eq!(
+            scan(
+                vec![
+                    a,
+                    b,
+                    json!({"type":"message","item_id":"call_a","call_id":null})
+                ],
+                true
+            )
+            .skipped,
+            1
+        );
+    }
+
+    #[test]
+    fn over_limit_does_not_rewrite_an_early_pair() {
+        let mut items = pair("call_a").to_vec();
+        items.resize(32_768, json!({"role":"user","content":"test"}));
+        assert_eq!(scan(items.clone(), true).eligible, 1);
+        items.push(json!({"role":"user","content":"test"}));
+        let body = serde_json::to_vec(&json!({"input":items})).unwrap();
+        assert!(inspect(&body, true).is_none());
     }
 }

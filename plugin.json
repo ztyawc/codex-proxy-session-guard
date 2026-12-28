@@ -3,7 +3,7 @@
   "name": "session-guard",
   "displayName": "会话兼容助手",
   "publisher": "ztyawc",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "检查 Responses 历史中的自定义工具调用，可按需省略误用 call_id 的可选 id",
   "license": "Apache-2.0",
   "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
@@ -18,6 +18,24 @@
     },
     "management": { "version": 2 }
   },
+  "state": [{
+    "namespace": "statistics",
+    "schemaVersion": 1,
+    "migratesFrom": [],
+    "maximumRecords": 1,
+    "maximumBytes": 16384,
+    "maximumValueBytes": 16384,
+    "schema": {
+      "type": "object",
+      "required": ["total", "days", "batch"],
+      "additionalProperties": false,
+      "properties": {
+        "total": { "type": "object" },
+        "days": { "type": "object", "maxProperties": 7 },
+        "batch": { "type": "integer" }
+      }
+    }
+  }],
   "resources": {
     "web/index.html": "text/html",
     "web/app.js": "text/javascript",

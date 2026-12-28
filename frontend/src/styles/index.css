@@ -33,3 +33,17 @@ body {
 p {
   margin: 0;
 }
+
+table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+th,
+td {
+  overflow-wrap: anywhere;
+  padding-block: 0.55rem;
+  vertical-align: middle;
+}
+tr:nth-child(even) {
+  @apply bg-z-fill-tertiary;
+}

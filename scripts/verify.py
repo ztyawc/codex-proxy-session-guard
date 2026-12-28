@@ -25,7 +25,7 @@ for cpu, machine in (("x86_64", 62), ("aarch64", 183)):
     with tarfile.open(archive, "r:gz") as plugin:
         manifest = json.load(plugin.extractfile("plugin.json"))
         package = manifest["package"]
-        for field in ("name", "publisher", "version", "main", "engines", "resources", "configurationSchema"):
+        for field in ("name", "publisher", "version", "main", "engines", "resources", "state", "configurationSchema"):
             if manifest[field] != author[field]:
                 raise ValueError(f"Manifest mismatch for {field}")
         if package["protocolVersion"] != 9 or package["target"] != {"os":"linux", "architecture":cpu}:
