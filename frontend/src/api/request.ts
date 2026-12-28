@@ -23,7 +23,7 @@ export async function get(path: string): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(response.body))
 }
 
-export async function prepareRollback() {
+export async function prepareRollback(version: '0.1.0' | '0.2.0') {
   const host = window.codexProxyPlugin
   if (host?.version !== 2)
     throw new Error('请从 CPR 插件菜单打开此页')
@@ -31,8 +31,13 @@ export async function prepareRollback() {
     method: 'POST',
     path: 'session-guard/v1/prepare-rollback',
     contentType: 'application/json',
-    body: JSON.stringify({ confirm: 'erase-statistics-for-0.1.0' }),
+    body: JSON.stringify({
+      confirm: version === '0.2.0'
+        ? 'merge-statistics-for-0.2.0'
+        : 'erase-statistics-for-0.1.0',
+    }),
   })
-  if (reply.status !== 200 || JSON.parse(new TextDecoder().decode(reply.body)).rollbackReady !== true)
+  const result = JSON.parse(new TextDecoder().decode(reply.body))
+  if (reply.status !== 200 || result.rollbackReady !== true || result.rollbackVersion !== version)
     throw new Error('回退准备未完成')
 }

@@ -11,6 +11,10 @@ const data = shallowRef<Stats>()
 const loading = shallowRef(false)
 const failed = shallowRef(false)
 const confirmation = shallowRef('')
+const target = shallowRef<'0.2.0' | '0.1.0'>('0.2.0')
+const requiredText = computed(() => target.value === '0.2.0'
+  ? '合并统计'
+  : '清除统计')
 const preparing = shallowRef(false)
 const rollbackError = shallowRef(false)
 const updated = shallowRef('')
@@ -59,13 +63,13 @@ async function refresh() {
     loading.value = false
   }
 }
-async function clearForRollback() {
-  if (confirmation.value !== '清除统计' || loading.value || preparing.value)
+async function prepareForRollback() {
+  if (confirmation.value !== requiredText.value || loading.value || preparing.value || failed.value)
     return
   preparing.value = true
   rollbackError.value = false
   try {
-    await prepareRollback()
+    await prepareRollback(target.value)
     confirmation.value = ''
     await refresh()
   }
@@ -117,6 +121,11 @@ onMounted(refresh)
               <span class="wrap-anywhere text-2xl font-heavy tabular-nums">{{ card.value?.toLocaleString('zh-CN') }}</span>
             </div>
           </div>
+          <div class="flex flex-wrap gap-x-6 gap-y-2 text-z-sm tabular-nums">
+            <span>函数调用（fc） <strong>{{ totals.functionRepaired.toLocaleString('zh-CN') }}</strong></span>
+            <span>自定义工具（ctc） <strong>{{ totals.customRepaired.toLocaleString('zh-CN') }}</strong></span>
+            <span v-if="totals.unclassified" class="text-z-text-secondary">旧版未分类 {{ totals.unclassified.toLocaleString('zh-CN') }}</span>
+          </div>
           <div class="flex flex-wrap gap-x-6 gap-y-2 tabular-nums">
             <span>平均检查 {{ latency(totals.meanUs) }}</span>
             <span>P95 约 {{ latency(totals.p95Us) }}</span>
@@ -124,9 +133,9 @@ onMounted(refresh)
           </div>
           <div class="grid gap-2 text-z-xs leading-relaxed text-z-text-secondary">
             <p>耗时含排队与历史检查，不含统计存储和上游等待。未解析请求原样转发。</p>
-            <p>按 API 密钥和调用 ID 去重，最多记住 65,536 个不同组合。重启或重新加载会重置去重缓存，已保存的累计值保留。观察期间不计入修复。</p>
+            <p>按 API 密钥、调用类型和调用 ID 去重，最多记住 65,536 个不同组合。重启或重新加载会重置去重缓存，已保存的累计值保留。观察期间不计入修复。</p>
             <p v-if="data.rollbackReady" role="status" class="text-z-error-text">
-              已清除保存的汇总，暂停写入。现在可切回 v0.1.0。如要恢复保存，请重新加载插件。
+              {{ data.rollbackVersion === '0.2.0' ? '已合并分类并保留汇总' : '已清除保存的汇总' }}，暂停写入。现在可切回 v{{ data.rollbackVersion }}。如要恢复保存，请重新加载插件。
             </p>
             <p v-else-if="!data.storageReady" role="status" class="text-z-error-text">
               统计尚未同步，当前数字可能不完整。请求照常处理，请稍后刷新。
@@ -186,21 +195,32 @@ onMounted(refresh)
         </div>
         <details v-if="data && !data.rollbackReady" class="text-z-xs text-z-text-secondary">
           <summary class="cursor-pointer">
-            仅在需要回退到 v0.1.0 时使用
+            仅在需要回退旧版本时使用
           </summary>
           <div class="mt-3 grid gap-3 leading-relaxed">
-            <p>旧版本不支持保存统计。回退前请自行记录需要的数字。此操作将永久清除本插件统计，暂停本次运行的统计保存，不改变修复设置或 API 密钥范围。普通升级、停用无需操作。</p>
+            <div class="flex flex-wrap gap-2" role="group" aria-label="回退目标">
+              <ZButton v-for="v in (['0.2.0', '0.1.0'] as const)" :key="v" size="small" :type="target === v ? 'primary' : 'default'" :aria-pressed="target === v" :disabled="preparing" @click="target = v; confirmation = ''">
+                v{{ v }}
+              </ZButton>
+            </div>
+            <p v-if="target === '0.2.0'">
+              v0.2.0 只支持合并后的统计。此操作会永久移除 fc 和 ctc 分类明细，保留修复总数和每日汇总。
+            </p>
+            <p v-else>
+              v0.1.0 不支持保存统计。此操作将永久清除本插件的全部统计。
+            </p>
+            <p>请先记录需要的数字。确认后本次运行暂停保存，修复设置和 API 密钥范围不变。普通升级、停用无需操作。</p>
             <label for="rollback-confirm" class="flex flex-wrap items-center gap-2">
-              输入「清除统计」确认
+              输入「{{ requiredText }}」确认
               <input id="rollback-confirm" v-model="confirmation" class="min-w-0 rounded-z bg-z-fill-secondary p-2 text-z-text" :disabled="preparing" autocomplete="off">
             </label>
             <div>
-              <ZButton size="small" :disabled="loading || preparing || confirmation !== '清除统计'" @click="clearForRollback">
-                清除统计并准备回退
+              <ZButton size="small" :disabled="loading || preparing || failed || confirmation !== requiredText" @click="prepareForRollback">
+                {{ requiredText }}并准备回退
               </ZButton>
             </div>
             <p v-if="rollbackError" role="alert" class="text-z-error-text">
-              未确认清除结果，请刷新后核对。
+              未确认回退准备结果，请刷新后核对。
             </p>
           </div>
         </details>

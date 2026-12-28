@@ -56,12 +56,28 @@ fn today() -> u64 {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repairs {
+    function: u64,
+    custom: u64,
+}
+
+impl Repairs {
+    fn empty(&self) -> bool {
+        self.function == 0 && self.custom == 0
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Totals {
     checked: u64,
     affected: u64,
     eligible: u64,
     repaired: u64,
+    // v0.2.0 只保存总数，回退前移除新增字段以兼容旧版的严格反序列化。
+    #[serde(default, skip_serializing_if = "Repairs::empty")]
+    by_tool: Repairs,
     repeated: u64,
     skipped: u64,
     unparsed: u64,
@@ -76,6 +92,8 @@ impl Totals {
         self.affected = self.affected.saturating_add(rhs.affected);
         self.eligible = self.eligible.saturating_add(rhs.eligible);
         self.repaired = self.repaired.saturating_add(rhs.repaired);
+        self.by_tool.function = self.by_tool.function.saturating_add(rhs.by_tool.function);
+        self.by_tool.custom = self.by_tool.custom.saturating_add(rhs.by_tool.custom);
         self.repeated = self.repeated.saturating_add(rhs.repeated);
         self.skipped = self.skipped.saturating_add(rhs.skipped);
         self.unparsed = self.unparsed.saturating_add(rhs.unparsed);
@@ -107,6 +125,8 @@ impl Totals {
         json!({
             "checked": self.checked, "affected": self.affected, "eligible": self.eligible,
             "repaired": self.repaired, "skipped": self.skipped, "unparsed": self.unparsed,
+            "functionRepaired": self.by_tool.function, "customRepaired": self.by_tool.custom,
+            "unclassified": self.repaired.saturating_sub(self.by_tool.function).saturating_sub(self.by_tool.custom),
             "firstSeen": self.repaired.saturating_sub(self.repeated), "repeated": self.repeated,
             "meanUs": self.elapsed_us.checked_div(self.checked).unwrap_or(0),
             "p95Us": self.p95(), "maxUs": self.max_us,
@@ -124,6 +144,13 @@ struct Aggregate {
 }
 
 impl Aggregate {
+    fn remove_breakdown(&mut self) {
+        self.total.by_tool = Repairs::default();
+        for day in self.days.values_mut() {
+            day.by_tool = Repairs::default();
+        }
+    }
+
     fn add(&mut self, other: &Self, now: u64) {
         self.total.add(&other.total);
         for (&d, counts) in &other.days {
@@ -165,7 +192,7 @@ struct Inner {
     pending: Aggregate,
     last_attempt: Option<Instant>,
     ready: bool,
-    paused: bool,
+    rollback: Option<&'static str>,
 }
 
 impl Inner {
@@ -180,6 +207,8 @@ impl Inner {
             delta.eligible = scan.eligible;
             delta.skipped = scan.skipped;
             delta.repaired = scan.fingerprints.len() as u64;
+            delta.by_tool.function = scan.function_repaired;
+            delta.by_tool.custom = delta.repaired.saturating_sub(scan.function_repaired);
             for &hash in &scan.fingerprints {
                 delta.repeated += u64::from(self.recent.repeated(hash));
             }
@@ -223,7 +252,8 @@ impl Inner {
             })
             .collect();
         json!({"totals":all.total.view(), "week":week.view(), "days":days,
-            "storageReady":self.ready, "rollbackReady":self.paused, "pending":self.pending.total.checked.saturating_add(self.in_flight.total.checked)})
+            "storageReady":self.ready, "rollbackReady":self.rollback.is_some(), "rollbackVersion":self.rollback,
+            "pending":self.pending.total.checked.saturating_add(self.in_flight.total.checked)})
     }
 }
 
@@ -253,7 +283,7 @@ impl Stats {
         };
         {
             let mut state = self.lock();
-            if state.paused {
+            if state.rollback.is_some() {
                 return;
             }
             if !force
@@ -268,7 +298,7 @@ impl Stats {
         }
         // 宿主回调必须依附当前调用；统计异常不能阻断或重发业务请求。
         let budget = Duration::from_millis(if force { 500 } else { 25 });
-        let _ = tokio::time::timeout(budget, self.save(host)).await;
+        let _ = tokio::time::timeout(budget, self.save(host, false)).await;
     }
 
     async fn load(host: &HostClient) -> Option<StateGetResult> {
@@ -285,8 +315,19 @@ impl Stats {
 
     // v0.1.0 未声明私有状态。仅在管理员显式确认后清除这一条记录，
     // 并在本进程余下生命周期禁写，避免回退前有流量重新创建记录。
-    pub async fn prepare_rollback(&self, host: &HostClient) -> Option<()> {
+    pub async fn prepare_rollback(&self, host: &HostClient, target: &'static str) -> Option<()> {
         let _permit = self.writing.lock().await;
+        if let Some(previous) = self.lock().rollback {
+            return (previous == target).then_some(());
+        }
+        if target == "0.2.0" {
+            self.save(host, true).await?;
+            self.lock().rollback = Some(target);
+            return Some(());
+        }
+        if target != "0.1.0" {
+            return None;
+        }
         if let Some(record) = Self::load(host).await?.record {
             if record.schema_version != 1 {
                 return None;
@@ -300,13 +341,13 @@ impl Stats {
             }
         }
         *self.lock() = Inner {
-            paused: true,
+            rollback: Some(target),
             ..Inner::default()
         };
         Some(())
     }
 
-    async fn save(&self, host: &HostClient) -> Option<()> {
+    async fn save(&self, host: &HostClient, legacy: bool) -> Option<()> {
         let response = Self::load(host).await?;
         let (remote, version) = match response.record {
             Some(r) if r.schema_version == 1 => {
@@ -315,7 +356,17 @@ impl Stats {
             Some(_) => return None,
             None => (Aggregate::default(), None),
         };
-        let next = self.lock().prepare(remote, today())?;
+        let mut next = {
+            let mut state = self.lock();
+            match state.prepare(remote, today()) {
+                Some(next) => next,
+                None if legacy && version.is_some() => state.saved.clone(),
+                None => return Some(()),
+            }
+        };
+        if legacy {
+            next.remove_breakdown();
+        }
         let params = json!({"namespace":"statistics","key":"summary","expected_version":version,"value":next});
         let reply = host.call(STATE_PUT, params, vec![]).await.ok()?;
         let _: StatePutResult = serde_json::from_value(reply.result).ok()?;
@@ -330,6 +381,56 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_mixed_counts_and_export_for_previous_version() {
+        let mut old = Inner::default();
+        old.record(
+            Some(&Scan {
+                eligible: 1,
+                fingerprints: vec![1],
+                ..Scan::default()
+            }),
+            45,
+            10,
+        );
+        let mut legacy = old.pending;
+        legacy.remove_breakdown();
+        let original = serde_json::to_value(&legacy).unwrap();
+        assert!(!original.to_string().contains("byTool"));
+        let mut s = Inner::default();
+        s.record(
+            Some(&Scan {
+                eligible: 3,
+                function_repaired: 2,
+                fingerprints: vec![2, 3, 4],
+                ..Scan::default()
+            }),
+            34,
+            11,
+        );
+        let mut combined = s
+            .prepare(serde_json::from_value(original).unwrap(), 11)
+            .unwrap();
+        let stored = serde_json::to_value(&combined).unwrap();
+        let restored = Inner {
+            saved: serde_json::from_value(stored).unwrap(),
+            ..Inner::default()
+        };
+        let v = restored.view(11);
+        for k in ["totals", "week"] {
+            assert_eq!(v[k]["repaired"], 4);
+            assert_eq!(v[k]["functionRepaired"], 2);
+            assert_eq!(v[k]["customRepaired"], 1);
+            assert_eq!(v[k]["unclassified"], 1);
+        }
+        assert_eq!(v["days"][6]["totals"]["functionRepaired"], 2);
+        combined.remove_breakdown();
+        let exported = serde_json::to_value(&combined).unwrap();
+        assert!(!exported.to_string().contains("byTool"));
+        assert_eq!(exported["total"]["repaired"], 4);
+        assert_eq!(exported["days"]["11"]["repaired"], 3);
+    }
 
     #[test]
     fn repeat_cache_is_bounded_and_not_serialized() {

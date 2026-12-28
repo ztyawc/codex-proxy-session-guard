@@ -83,7 +83,13 @@ async fn start(repair: bool, stage: Stage) -> (Peer, CallContext) {
 async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
     let (mut host, context) = start(repair, Stage::Request).await;
     let params = json!({"settings_sources":null,"settings":null,"client_key_id":"fixture","account_group_ids":[],"request_id":"r","mount":"request","operation":"generate","protocol":"openai","endpoint":path,"transport":transport,"account_relation":"unknown"});
-    let mut body = json!({"input":[{"type":"custom_tool_call","id":"call_test","call_id":"call_test","input":"1","name":"exec"},{"type":"custom_tool_call_output","call_id":"call_test","output":"done"}]});
+    let mut body = json!({"input":[
+        {"type":"custom_tool_call","id":"call_test","call_id":"call_test","input":"1","name":"exec"},
+        {"type":"custom_tool_call_output","call_id":"call_test","output":"done"},
+        {"type":"function_call","id":"call_example","call_id":"call_example","arguments":"{}","name":"lookup"},
+        {"type":"function_call_output","call_id":"call_example","output":"done"},
+        {"type":"reasoning","id":"rs_sample","encrypted_content":"unchanged"}
+    ]});
     host.send(Frame {
         message: Message::Call {
             id: 1,
@@ -127,7 +133,14 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
                 }
                 if method == "host.state.put" {
                     assert_eq!(params["value"]["total"]["checked"], 1);
-                    assert_eq!(params["value"]["total"]["repaired"], u64::from(repair));
+                    assert_eq!(params["value"]["total"]["repaired"], 2 * u64::from(repair));
+                    if repair {
+                        assert_eq!(
+                            params["value"]["total"]["byTool"],
+                            json!({"function":1,"custom":1})
+                        );
+                    }
+                    assert!(!params.to_string().contains("call_example"));
                     assert!(!params.to_string().contains("call_test"));
                     let reply = if reject {
                         Message::Error {
@@ -148,6 +161,7 @@ async fn exchange(repair: bool, transport: &str, path: &str, reject: bool) {
                 assert_eq!(method, "host.middleware.next");
                 if repair && transport != "internal" && path == "/v1/responses" {
                     body["input"][0].as_object_mut().unwrap().remove("id");
+                    body["input"][2].as_object_mut().unwrap().remove("id");
                     assert_eq!(params["body"], "replace");
                     assert_eq!(serde_json::from_slice::<Value>(&f.payload).unwrap(), body);
                 } else {

@@ -14,6 +14,41 @@ pub(super) struct Scan {
     pub skipped: u64,
     pub body: Option<Vec<u8>>,
     pub fingerprints: Vec<u64>,
+    pub function_repaired: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Tool {
+    Function,
+    Custom,
+}
+
+impl Tool {
+    fn from_call(kind: &str) -> Option<Self> {
+        match kind {
+            "function_call" => Some(Self::Function),
+            "custom_tool_call" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    fn from_output(kind: &str) -> Option<Self> {
+        match kind {
+            "function_call_output" => Some(Self::Function),
+            "custom_tool_call_output" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    fn has_payload(self, item: &Item<'_>) -> bool {
+        match self {
+            Self::Function => item
+                .arguments
+                .and_then(read_str)
+                .is_some_and(|args| serde_json::from_str::<serde::de::IgnoredAny>(&args).is_ok()),
+            Self::Custom => item.input.is_some_and(|v| v.get().starts_with('"')),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,13 +118,27 @@ struct Item<'a> {
     #[serde(borrow)]
     input: Option<&'a RawValue>,
     #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    namespace: Option<&'a RawValue>,
+    #[serde(borrow)]
     output: Option<&'a RawValue>,
     #[serde(borrow)]
     encrypted_content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    encrypted_function_args: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "status")]
     status: Option<Cow<'a, str>>,
     #[serde(borrow)]
     caller: Option<Caller<'a>>,
+}
+
+impl Item<'_> {
+    fn complete_and_plain(&self) -> bool {
+        self.status.as_deref().is_none_or(|s| s == "completed")
+            && self.encrypted_content.is_none()
+            && self.encrypted_function_args.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -99,10 +148,30 @@ struct Caller<'a> {
 }
 
 #[derive(Default)]
-struct Links {
+struct Links<'a> {
     calls: usize,
     outputs: usize,
-    paired_at: Option<usize>,
+    result: Option<Output<'a>>,
+}
+
+struct Output<'a> {
+    index: usize,
+    tool: Tool,
+    name: Option<&'a RawValue>,
+    namespace: Option<&'a RawValue>,
+}
+
+impl Output<'_> {
+    fn matches(&self, index: usize, tool: Tool, call: &Item<'_>) -> bool {
+        self.index > index
+            && self.tool == tool
+            && self.name.is_none_or(|v| {
+                read_str(v).is_some_and(|s| Some(s) == call.name.and_then(read_str))
+            })
+            && self.namespace.is_none_or(|v| {
+                read_str(v).is_some_and(|s| Some(s) == call.namespace.and_then(read_str))
+            })
+    }
 }
 
 // RawValue 借用请求正文，定位单个成员的边界，避免重写工具参数、未知字段或大数
@@ -139,13 +208,13 @@ fn cut(body: &[u8], value: &RawValue) -> Option<Range<usize>> {
 
 #[cfg(test)]
 fn inspect(body: &[u8], repair: bool) -> Option<Scan> {
-    inspect_scoped(body, repair, |_| 0)
+    inspect_scoped(body, repair, |_, _| 0)
 }
 
 pub(super) fn inspect_scoped(
     body: &[u8],
     repair: bool,
-    fingerprint: impl Fn(&str) -> u64,
+    fingerprint: impl Fn(Tool, &str) -> u64,
 ) -> Option<Scan> {
     let doc: Document = serde_json::from_slice(body).ok()?;
     let mut scan = Scan::default();
@@ -176,33 +245,34 @@ pub(super) fn inspect_scoped(
         {
             referenced.insert(key.clone());
         }
-        let suspect = item.kind == "custom_tool_call"
-            && id.as_deref().is_some_and(|id| id.starts_with("call_"));
+        let suspect = Tool::from_call(&item.kind)
+            .filter(|_| id.as_deref().is_some_and(|id| id.starts_with("call_")));
         if item.call_id.is_empty() {
-            scan.skipped += u64::from(suspect);
+            scan.skipped += u64::from(suspect.is_some());
             continue;
         }
         let link = links.entry(item.call_id.clone()).or_default();
-        match item.kind.as_ref() {
-            "custom_tool_call_output" | "function_call_output" => {
-                link.outputs += 1;
-                if item.kind == "custom_tool_call_output"
-                    && item.status.as_deref().is_none_or(|s| s == "completed")
-                    && item.output.is_some_and(|v| v.get().starts_with(['"', '[']))
-                {
-                    link.paired_at = Some(index);
-                }
+        if let Some(tool) = Tool::from_output(&item.kind) {
+            link.outputs += 1;
+            if item.complete_and_plain()
+                && item.output.is_some_and(|v| v.get().starts_with(['"', '[']))
+            {
+                link.result = Some(Output {
+                    index,
+                    tool,
+                    name: item.name,
+                    namespace: item.namespace,
+                });
             }
-            _ => {
-                link.calls += 1;
-                if suspect {
-                    candidates.push((index, item, id?));
-                }
+        } else {
+            link.calls += 1;
+            if let Some(tool) = suspect {
+                candidates.push((index, tool, item, id?));
             }
         }
     }
     let mut cuts = Vec::new();
-    for (index, item, id) in candidates {
+    for (index, tool, item, id) in candidates {
         let link = &links[item.call_id.as_ref()];
         if id == item.call_id
             && id.len() > 5
@@ -211,19 +281,22 @@ pub(super) fn inspect_scoped(
             && !referenced.contains(&id)
             && link.calls == 1
             && link.outputs == 1
-            && link.paired_at.is_some_and(|n| n > index)
-            && item.status.as_deref().is_none_or(|s| s == "completed")
-            && item.encrypted_content.is_none()
+            && link
+                .result
+                .as_ref()
+                .is_some_and(|out| out.matches(index, tool, &item))
+            && item.complete_and_plain()
             && item
                 .name
                 .and_then(read_str)
                 .is_some_and(|s| !s.trim().is_empty())
-            && item.input.is_some_and(|v| v.get().starts_with('"'))
+            && tool.has_payload(&item)
             && let Some(range) = cut(body, item.id?)
         {
             scan.eligible += 1;
             if repair {
-                scan.fingerprints.push(fingerprint(&id));
+                scan.function_repaired += u64::from(tool == Tool::Function);
+                scan.fingerprints.push(fingerprint(tool, &id));
                 cuts.push(range);
             }
         } else {
@@ -253,6 +326,119 @@ mod tests {
             json!({"type":"custom_tool_call","id":id,"call_id":id,"name":"exec","input":"text"}),
             json!({"type":"custom_tool_call_output","call_id":id,"output":"ok","id":"ctco_1"}),
         ]
+    }
+    fn function_pair(id: &str) -> [Value; 2] {
+        [
+            json!({"type":"function_call","id":id,"call_id":id,"name":"lookup","namespace":"demo","arguments":r#"{"place":"X"}"#}),
+            json!({"type":"function_call_output","call_id":id,"output":[{"type":"input_text","text":"done"}],"name":"lookup","namespace":"demo"}),
+        ]
+    }
+
+    #[test]
+    fn function_at_both_reported_offsets_and_custom_in_same_history() {
+        for at in [76, 88] {
+            let mut items = vec![json!({"type":"message","role":"user","content":"hello"}); at];
+            items.extend(function_pair("call_fixture"));
+            items.extend(pair("call_custom"));
+            items.push(json!({"type":"reasoning","id":"rs_demo","encrypted_content":"keep"}));
+            let observer = scan(items.clone(), false);
+            assert_eq!((observer.eligible, observer.function_repaired), (2, 0));
+            assert!(observer.body.is_none() && observer.fingerprints.is_empty());
+            let fixed = scan(items.clone(), true);
+            assert_eq!(
+                (
+                    fixed.eligible,
+                    fixed.function_repaired,
+                    fixed.fingerprints.len()
+                ),
+                (2, 1, 2)
+            );
+            for n in [at, at + 2] {
+                items[n].as_object_mut().unwrap().remove("id");
+            }
+            let body = fixed.body.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["input"],
+                json!(items)
+            );
+            assert!(inspect(&body, true).unwrap().body.is_none());
+        }
+    }
+
+    #[test]
+    fn function_arguments_and_unknown_fields_are_byte_preserved() {
+        let s = r#"{"input":[{"type":"function_call","name":"lookup","i\u0064":"call_A","call_id":"call_A","arguments":"{\"x\":999999999999999999999}","namespace":"demo","status":"completed"},{"type":"function_call_output","call_id":"call_A","output":"raw","status":"completed"}],"extra":"\u0041"}"#;
+        let actual = inspect(s.as_bytes(), true).unwrap().body.unwrap();
+        assert_eq!(actual, s.replace(r#","i\u0064":"call_A""#, "").as_bytes());
+    }
+
+    #[test]
+    fn do_not_cross_pair_or_guess_missing_details() {
+        let [a, b] = function_pair("call_test");
+        let [c, d] = pair("call_test");
+        for input in [
+            vec![a.clone(), d],
+            vec![c, b.clone()],
+            vec![a.clone()],
+            vec![b.clone(), a.clone()],
+            vec![a.clone(), b.clone(), b.clone()],
+            vec![a.clone(), a.clone(), b.clone()],
+            vec![
+                a.clone(),
+                b.clone(),
+                json!({"type":"item_reference","id":"call_test"}),
+            ],
+            vec![
+                a.clone(),
+                b.clone(),
+                json!({"type":"message","caller":{"type":"program","caller_id":"call_test"}}),
+            ],
+        ] {
+            assert!(scan(input, true).body.is_none());
+        }
+        for (n, key, value) in [
+            (0, "id", json!("fc_valid")),
+            (0, "id", json!("call_other")),
+            (0, "status", json!("in_progress")),
+            (1, "status", Value::Null),
+            (0, "arguments", json!({})),
+            (0, "arguments", json!("{")),
+            (0, "arguments", Value::Null),
+            (0, "encrypted_content", json!("opaque")),
+            (0, "encrypted_function_args", json!(["opaque"])),
+            (1, "encrypted_content", json!("opaque")),
+            (1, "call_id", Value::Null),
+            (1, "namespace", json!("other")),
+            (1, "name", json!("different")),
+            (1, "output", Value::Null),
+        ] {
+            let mut input = [a.clone(), b.clone()];
+            input[n][key] = value;
+            assert!(scan(input.into(), true).body.is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn unrelated_tools_and_other_prefixes_are_untouched() {
+        for kind in [
+            "tool_search_call",
+            "computer_call",
+            "web_search_call",
+            "local_shell_call",
+            "mcp_call",
+            "image_generation_call",
+            "reasoning",
+            "compaction",
+            "message",
+            "custom_tool_call_output",
+            "function_call_output",
+        ] {
+            let mut input = function_pair("call_unrelated");
+            input[0]["type"] = json!(kind);
+            let result = scan(input.into(), true);
+            assert!(result.body.is_none());
+            assert_eq!(result.eligible, 0);
+        }
     }
     fn scan(items: Vec<Value>, repair: bool) -> Scan {
         inspect(

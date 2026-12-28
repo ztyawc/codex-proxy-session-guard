@@ -43,8 +43,9 @@ impl Inspector {
         let salt = self.salt.clone();
         let scope = salt.hash_one(key);
         let large = body.len() >= 128 * 1024;
-        let inspect =
-            move || history::inspect_scoped(&body, repair, |id| salt.hash_one((scope, id)));
+        let inspect = move || {
+            history::inspect_scoped(&body, repair, |tool, id| salt.hash_one((scope, tool, id)))
+        };
         if !large {
             return inspect();
         }
@@ -144,15 +145,17 @@ pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::erro
                     && call.request.path == ROLLBACK
                     && call.request.query.is_empty()
                     && call.request.content_type.as_deref() == Some("application/json")
-                    && call.payload.as_slice() == br#"{"confirm":"erase-statistics-for-0.1.0"}"#
+                    && let Some(target) = rollback_target(&call.payload)
                 {
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(3),
-                        totals.prepare_rollback(&call.host),
+                        totals.prepare_rollback(&call.host, target),
                     )
                     .await
                     {
-                        Ok(Some(())) => (200, json!({"rollbackReady":true})),
+                        Ok(Some(())) => {
+                            (200, json!({"rollbackReady":true,"rollbackVersion":target}))
+                        }
                         _ => (503, json!({"error":"not_ready"})),
                     }
                 } else {
@@ -167,6 +170,14 @@ pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::erro
             }
         })?
         .build()?)
+}
+
+fn rollback_target(payload: &[u8]) -> Option<&'static str> {
+    match payload {
+        br#"{"confirm":"erase-statistics-for-0.1.0"}"# => Some("0.1.0"),
+        br#"{"confirm":"merge-statistics-for-0.2.0"}"# => Some("0.2.0"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
