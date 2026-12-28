@@ -1,0 +1,38 @@
+{
+  "manifestVersion": 2,
+  "name": "session-guard",
+  "displayName": "会话兼容助手",
+  "publisher": "ztyawc",
+  "version": "0.1.0",
+  "description": "检查 Responses 历史中的自定义工具调用，可按需省略误用 call_id 的可选 id",
+  "license": "Apache-2.0",
+  "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 7,
+      "stages": ["request"],
+      "inputFormats": ["openai"],
+      "outputFormats": ["openai"]
+    },
+    "management": { "version": 2 }
+  },
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css"
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "repair": {
+        "type": "boolean",
+        "title": "自动修复工具调用 ID",
+        "description": "关闭时仅统计。开启后，对已配对、无引用的异常记录省略可选 id。建议先在高级设置限定 Client Key。",
+        "default": false
+      }
+    },
+    "additionalProperties": false
+  }
+}

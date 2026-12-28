@@ -1,0 +1,72 @@
+name: Session Guard packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, cpu: x86_64}
+          - {runner: ubuntu-24.04-arm, cpu: aarch64}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare native build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends python3
+          npm install -g pnpm@12.30.1
+          rustup component add rustfmt clippy
+          rustc -vV | grep -Fx "host: ${{ matrix.cpu }}-unknown-linux-gnu"
+      - name: Check plugin and run tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build the plugin and exercise the packaged binary
+        run: bash scripts/package
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: plugin-${{ matrix.cpu }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: plugin-*
+          path: dist
+          merge-multiple: true
+      - name: Verify archives, manifests and digests
+        run: python3 scripts/verify.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-packages
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

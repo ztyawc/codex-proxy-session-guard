@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target=$(rustc -vV | awk '/^host: /{print $2}')
+case "$target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+  *) echo "Use a native Linux GNU runner (ARM64 or AMD64)" >&2; exit 1 ;;
+esac
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend lint
+pnpm --dir frontend build
+cargo build --locked --release
+cli=${PLUGIN_CLI:-cpr-plugin}
+if ! command -v "$cli" >/dev/null;then
+  rev=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["dependencies"]["gateway-plugin-sdk"]["rev"])')
+  git init -q "$work/cpr"
+  git -C "$work/cpr" fetch --depth=1 https://github.com/zyycn/codex-proxy-rs.git "$rev"
+  git -C "$work/cpr" archive "$rev" backend release | tar -xf - -C "$work"
+  cargo build --locked --manifest-path "$work/backend/Cargo.toml" -p codex-proxy-plugin-cli --target-dir "$work/cli"
+  cli="$work/cli/debug/cpr-plugin"
+fi
+mkdir -p dist
+"$cli" package --target "$target" --manifest plugin.json --resource-map web=frontend/dist \
+  --binary target/release/codex-proxy-session-guard --output-dir dist
+version=$(node -p 'require("./plugin.json").version')
+archive="ztyawc.session-guard-$version-$target.tar.gz"
+(cd dist;sha256sum -c "$archive.sha256")
+tar xzf "dist/$archive" -C "$work" bin/plugin
+SESSION_GUARD_BIN="$work/bin/plugin" cargo test --locked --test session

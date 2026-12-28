@@ -1,0 +1,7 @@
+/target/
+dist/
+node_modules/
+*.tsbuildinfo
+.env*
+*.log
+__pycache__/
