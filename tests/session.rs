@@ -292,3 +292,112 @@ async fn rollback_requires_confirmation_and_successful_versioned_delete() {
         host.0.kill().await.unwrap();
     }
 }
+
+// Simulate the host entering the attempt stage while the outer request is suspended.
+// The protection decision must precede any upstream callback, including for compaction.
+#[tokio::test]
+async fn smart_guard_blocks_before_send_only_for_the_selected_client() {
+    for same_key in [true, false] {
+        let (mut host, context) = start(false, Stage::Request).await;
+        let mut params = json!({"settings_sources":null,"settings":null,"client_key_id":"selected","account_group_ids":[],"request_id":"r","mount":"request","operation":"generate","protocol":"openai","endpoint":"/v1/responses","transport":"http_sse","account_relation":"unknown"});
+        let body=br#"{"store":false,"input":[{"type":"reasoning","id":"rs_history","summary":[]},{"type":"compaction_trigger"}]}"#;
+        host.send(Frame {
+            message: Message::Call {
+                id: 1,
+                context: context.clone(),
+                method: "middleware.handle".into(),
+                params: params.clone(),
+            },
+            payload: body.to_vec(),
+        })
+        .await;
+        let mut attempts = 0;
+        let mut lookups = 0;
+        loop {
+            let f = host.recv().await;
+            match f.message {
+                Message::Suspend { .. } | Message::CallbackConsumed { .. } => {}
+                Message::Resume { id, epoch } => {
+                    host.send(Frame::control(Message::Resumed { id, epoch }))
+                        .await
+                }
+                Message::Callback {
+                    id,
+                    parent_id: 1,
+                    method,
+                    ..
+                } if method.starts_with("host.state.") => {
+                    host.send(Frame::control(Message::Error {
+                        id,
+                        error: PluginFault::new(ErrorCode::Upstream, "no storage"),
+                    }))
+                    .await;
+                }
+                Message::Callback {
+                    parent_id: 1,
+                    method,
+                    ..
+                } => {
+                    assert_eq!(method, "host.middleware.next");
+                    attempts += 1;
+                    assert_eq!(attempts, 1);
+                    let mut inner = context.clone();
+                    inner.stage = Stage::Attempt;
+                    inner.call_id = 3;
+                    inner.account_id = Some("target".into());
+                    params["mount"] = json!("attempt");
+                    params["account_id"] = json!("target");
+                    params["attempt_index"] = json!(1);
+                    params["account_relation"] = json!("different");
+                    if !same_key {
+                        params["client_key_id"] = json!("unselected");
+                    }
+                    host.send(Frame {
+                        message: Message::Call {
+                            id: 3,
+                            context: inner,
+                            method: "middleware.handle".into(),
+                            params: params.clone(),
+                        },
+                        payload: body.to_vec(),
+                    })
+                    .await;
+                }
+                Message::Callback {
+                    id,
+                    parent_id: 3,
+                    method,
+                    ..
+                } if same_key => {
+                    assert_eq!(method, "host.auth.get_runtime");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&f.payload).unwrap(),
+                        json!({"account_id":"target"})
+                    );
+                    lookups += 1;
+                    host.send(Frame{message:Message::Result{id,result:json!({})},payload:br#"{"account_id":"target","authentication_kind":"oauth","plan_type":"team"}"#.to_vec()}).await;
+                }
+                Message::Callback {
+                    parent_id: 3,
+                    method,
+                    params,
+                    ..
+                } if !same_key => {
+                    assert_eq!(method, "host.middleware.next");
+                    assert_eq!(params["body"], "preserve");
+                    assert!(f.payload.is_empty());
+                    break;
+                }
+                Message::Error { id: 3, error } if same_key => {
+                    assert_eq!(error.code, ErrorCode::Rejected);
+                    assert_eq!(error.http_status, Some(403));
+                    break;
+                }
+                msg => panic!("unexpected {msg:?}"),
+            }
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(lookups, usize::from(same_key));
+        host.0.kill().await.unwrap();
+    }
+}

@@ -5,11 +5,14 @@ use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    hash::RandomState,
     ops::Range,
 };
 
 #[derive(Default)]
 pub(super) struct Scan {
+    pub metadata: Option<serde_json::Value>,
+    pub reasoning: crate::reason::History,
     pub eligible: u64,
     pub skipped: u64,
     pub body: Option<Vec<u8>>,
@@ -52,12 +55,28 @@ impl Tool {
 }
 
 #[derive(Deserialize)]
-struct Document<'a> {
+pub(crate) struct Document<'a> {
     #[serde(borrow, default, deserialize_with = "read_input")]
-    input: Vec<&'a RawValue>,
+    pub input: Vec<&'a RawValue>,
+    #[serde(borrow)]
+    session_id: Option<&'a RawValue>,
+    #[serde(borrow, rename = "turnMetadata")]
+    turn_camel: Option<&'a RawValue>,
+    #[serde(borrow)]
+    turn_metadata: Option<&'a RawValue>,
+    #[serde(borrow, rename = "x-codex-turn-metadata")]
+    turn_header: Option<&'a RawValue>,
+    #[serde(borrow)]
+    client_metadata: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub previous_response_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub conversation: Option<&'a RawValue>,
 }
 // 直接读取 input 的元素，遇到第 32,769 个就停止，不为剩余元素分配索引。
-fn read_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<&'de RawValue>, D::Error> {
+pub(crate) fn read_input<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<&'de RawValue>, D::Error> {
     struct Bounded;
     impl<'de> serde::de::Visitor<'de> for Bounded {
         type Value = Vec<&'de RawValue>;
@@ -86,13 +105,15 @@ fn read_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<&'de RawValu
     }
     d.deserialize_any(Bounded)
 }
-fn read_str(raw: &RawValue) -> Option<Cow<'_, str>> {
+pub(crate) fn read_str(raw: &RawValue) -> Option<Cow<'_, str>> {
     #[derive(Deserialize)]
     struct S<'a>(#[serde(borrow)] Cow<'a, str>);
     serde_json::from_str::<S>(raw.get()).ok().map(|s| s.0)
 }
 // status 缺失由 serde(default) 处理。显式 null 不等于已完成。
-fn status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Cow<'de, str>>, D::Error> {
+pub(crate) fn status<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Cow<'de, str>>, D::Error> {
     Ok(Some(read_opt(d)?))
 }
 // 工具搜索等无关条目允许 call_id 为 null，不应中断整份历史的检查。
@@ -208,16 +229,38 @@ fn cut(body: &[u8], value: &RawValue) -> Option<Range<usize>> {
 
 #[cfg(test)]
 fn inspect(body: &[u8], repair: bool) -> Option<Scan> {
-    inspect_scoped(body, repair, |_, _| 0)
+    inspect_with_reason(body, repair, |_, _| 0, &RandomState::new(), 0)
 }
 
-pub(super) fn inspect_scoped(
+pub(super) fn inspect_with_reason(
     body: &[u8],
     repair: bool,
     fingerprint: impl Fn(Tool, &str) -> u64,
+    salt: &RandomState,
+    scope: u64,
 ) -> Option<Scan> {
     let doc: Document = serde_json::from_slice(body).ok()?;
-    let mut scan = Scan::default();
+    let mut metadata: Option<serde_json::Value> = doc
+        .client_metadata
+        .filter(|v| v.get().len() <= 16384)
+        .and_then(|v| serde_json::from_str(v.get()).ok())
+        .filter(serde_json::Value::is_object);
+    for (field, raw) in [
+        ("body_session", doc.session_id),
+        (
+            "body_turn",
+            doc.turn_camel.or(doc.turn_metadata).or(doc.turn_header),
+        ),
+    ] {
+        if let Some(v) = raw.filter(|s| s.get().len() <= 16384).and_then(read_str) {
+            metadata.get_or_insert_with(|| serde_json::json!({}))[field] = serde_json::json!(v);
+        }
+    }
+    let mut scan = Scan {
+        metadata,
+        ..Scan::default()
+    };
+    scan.reasoning.native = doc.conversation.is_some() || doc.previous_response_id.is_some();
     let raw = doc.input;
     let mut ids = HashSet::new();
     let mut referenced = HashSet::new();
@@ -244,6 +287,11 @@ pub(super) fn inspect_scoped(
             && let Some(key) = &caller.caller_id
         {
             referenced.insert(key.clone());
+        }
+        match item.kind.as_ref() {
+            "compaction_trigger" => scan.reasoning.compact = true,
+            "reasoning" => scan.reasoning.push(raw_item, salt, scope),
+            _ => {}
         }
         let suspect = Tool::from_call(&item.kind)
             .filter(|_| id.as_deref().is_some_and(|id| id.starts_with("call_")));

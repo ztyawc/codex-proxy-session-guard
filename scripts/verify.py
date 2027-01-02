@@ -31,8 +31,9 @@ for cpu, machine in (("x86_64", 62), ("aarch64", 183)):
         if package["protocolVersion"] != 9 or package["target"] != {"os":"linux", "architecture":cpu}:
             raise ValueError("Incompatible protocol or platform")
         capabilities = manifest["contributes"]
-        if ({k: v["version"] for k, v in capabilities.items()} != {"management": 2, "middleware": 7}
-                or capabilities["middleware"]["stages"] != ["request"]):
+        if ({k: v["version"] for k, v in capabilities.items()} != {"management": 2, "middleware": 7, "scheduler": 4, "observer": 2}
+                or any(sorted(capabilities["middleware"][field]) != sorted(author["contributes"]["middleware"][field])
+                       for field in ("stages", "httpPaths", "websocketErrorCodes", "inputFormats", "outputFormats"))):
             raise ValueError("Unexpected plugin capabilities")
         files = {author["main"], *author["resources"]}
         if (set(package["files"]) != files

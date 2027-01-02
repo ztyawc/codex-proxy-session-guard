@@ -68,9 +68,43 @@ impl Repairs {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(super) struct Risk {
+    pub attempts: u64,
+    pub compact: u64,
+    pub warnings: u64,
+    pub received: u64,
+    pub missing: u64,
+    pub not_found: u64,
+    pub invalid: u64,
+    pub preferred: u64,
+    pub blocked: u64,
+    pub omitted: u64,
+}
+impl Risk {
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+    fn add(&mut self, more: &Self) {
+        self.attempts = self.attempts.saturating_add(more.attempts);
+        self.compact = self.compact.saturating_add(more.compact);
+        self.warnings = self.warnings.saturating_add(more.warnings);
+        self.received = self.received.saturating_add(more.received);
+        self.missing = self.missing.saturating_add(more.missing);
+        self.not_found = self.not_found.saturating_add(more.not_found);
+        self.invalid = self.invalid.saturating_add(more.invalid);
+        self.preferred = self.preferred.saturating_add(more.preferred);
+        self.blocked = self.blocked.saturating_add(more.blocked);
+        self.omitted = self.omitted.saturating_add(more.omitted);
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Totals {
+    #[serde(default, skip_serializing_if = "Risk::empty")]
+    risk: Risk,
     checked: u64,
     affected: u64,
     eligible: u64,
@@ -88,6 +122,7 @@ struct Totals {
 
 impl Totals {
     fn add(&mut self, rhs: &Self) {
+        self.risk.add(&rhs.risk);
         self.checked = self.checked.saturating_add(rhs.checked);
         self.affected = self.affected.saturating_add(rhs.affected);
         self.eligible = self.eligible.saturating_add(rhs.eligible);
@@ -123,7 +158,7 @@ impl Totals {
 
     fn view(&self) -> Value {
         json!({
-            "checked": self.checked, "affected": self.affected, "eligible": self.eligible,
+            "risk":self.risk,"checked": self.checked, "affected": self.affected, "eligible": self.eligible,
             "repaired": self.repaired, "skipped": self.skipped, "unparsed": self.unparsed,
             "functionRepaired": self.by_tool.function, "customRepaired": self.by_tool.custom,
             "unclassified": self.repaired.saturating_sub(self.by_tool.function).saturating_sub(self.by_tool.custom),
@@ -144,7 +179,14 @@ struct Aggregate {
 }
 
 impl Aggregate {
+    fn remove_risk(&mut self) {
+        self.total.risk = Risk::default();
+        for d in self.days.values_mut() {
+            d.risk = Risk::default();
+        }
+    }
     fn remove_breakdown(&mut self) {
+        self.remove_risk();
         self.total.by_tool = Repairs::default();
         for day in self.days.values_mut() {
             day.by_tool = Repairs::default();
@@ -227,7 +269,7 @@ impl Inner {
             self.in_flight = Aggregate::default();
         }
         self.in_flight.add(&std::mem::take(&mut self.pending), now);
-        if self.in_flight.total.checked == 0 {
+        if self.in_flight.total.checked == 0 && self.in_flight.total.risk.empty() {
             self.ready = true;
             return None;
         }
@@ -252,7 +294,7 @@ impl Inner {
             })
             .collect();
         json!({"totals":all.total.view(), "week":week.view(), "days":days,
-            "storageReady":self.ready, "rollbackReady":self.rollback.is_some(), "rollbackVersion":self.rollback,
+            "riskPending":!self.pending.total.risk.empty() || !self.in_flight.total.risk.empty(),"storageReady":self.ready, "rollbackReady":self.rollback.is_some(), "rollbackVersion":self.rollback,
             "pending":self.pending.total.checked.saturating_add(self.in_flight.total.checked)})
     }
 }
@@ -273,6 +315,13 @@ impl Stats {
             .record(scan, elapsed.as_micros() as u64, today());
     }
 
+    pub fn risk(&self, delta: Risk) {
+        let now = today();
+        let mut state = self.lock();
+        state.pending.total.risk.add(&delta);
+        state.pending.prune(now);
+        state.pending.days.entry(now).or_default().risk.add(&delta);
+    }
     pub fn view(&self) -> Value {
         self.lock().view(today())
     }
@@ -298,7 +347,7 @@ impl Stats {
         }
         // 宿主回调必须依附当前调用；统计异常不能阻断或重发业务请求。
         let budget = Duration::from_millis(if force { 500 } else { 25 });
-        let _ = tokio::time::timeout(budget, self.save(host, false)).await;
+        let _ = tokio::time::timeout(budget, self.save(host, None)).await;
     }
 
     async fn load(host: &HostClient) -> Option<StateGetResult> {
@@ -320,8 +369,8 @@ impl Stats {
         if let Some(previous) = self.lock().rollback {
             return (previous == target).then_some(());
         }
-        if target == "0.2.0" {
-            self.save(host, true).await?;
+        if matches!(target, "0.2.0" | "0.2.1") {
+            self.save(host, Some(target)).await?;
             self.lock().rollback = Some(target);
             return Some(());
         }
@@ -347,7 +396,7 @@ impl Stats {
         Some(())
     }
 
-    async fn save(&self, host: &HostClient, legacy: bool) -> Option<()> {
+    async fn save(&self, host: &HostClient, legacy: Option<&str>) -> Option<()> {
         let response = Self::load(host).await?;
         let (remote, version) = match response.record {
             Some(r) if r.schema_version == 1 => {
@@ -360,12 +409,14 @@ impl Stats {
             let mut state = self.lock();
             match state.prepare(remote, today()) {
                 Some(next) => next,
-                None if legacy && version.is_some() => state.saved.clone(),
+                None if legacy.is_some() && version.is_some() => state.saved.clone(),
                 None => return Some(()),
             }
         };
-        if legacy {
+        if legacy == Some("0.2.0") {
             next.remove_breakdown();
+        } else if legacy.is_some() {
+            next.remove_risk();
         }
         let params = json!({"namespace":"statistics","key":"summary","expected_version":version,"value":next});
         let reply = host.call(STATE_PUT, params, vec![]).await.ok()?;
@@ -487,5 +538,42 @@ mod tests {
         assert!(s.prepare(retry, 10).is_none());
         assert_eq!(s.view(10)["pending"], 0);
         assert_eq!(s.view(10)["totals"]["checked"], 2);
+    }
+
+    #[test]
+    fn delayed_risk_only_batch_survives_retry_restart_and_rollback() {
+        let mut state = Inner::default();
+        state.record(
+            Some(&Scan {
+                eligible: 1,
+                function_repaired: 1,
+                fingerprints: vec![1],
+                ..Scan::default()
+            }),
+            12,
+            10,
+        );
+        let first = state.prepare(Aggregate::default(), 10).unwrap();
+        let delta = Risk {
+            attempts: 1,
+            invalid: 1,
+            ..Risk::default()
+        };
+        state.pending.total.risk.add(&delta);
+        state.pending.days.entry(10).or_default().risk.add(&delta);
+        let next = state.prepare(first, 10).unwrap();
+        assert!(state.prepare(next.clone(), 10).is_none());
+        let mut restored: Aggregate =
+            serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert_eq!(state.view(10)["week"]["risk"]["invalid"], 1);
+        assert_eq!(restored.total.risk.attempts, 1);
+        restored.remove_risk();
+        let saved = serde_json::to_value(&restored).unwrap();
+        assert!(!saved.to_string().contains("risk"));
+        assert_eq!(saved["total"]["byTool"]["function"], 1);
+        assert_eq!(saved["days"]["10"]["byTool"]["function"], 1);
+        restored.remove_breakdown();
+        assert!(!serde_json::to_string(&restored).unwrap().contains("byTool"));
+        assert_eq!(restored.total.repaired, 1);
     }
 }

@@ -3,8 +3,8 @@
   "name": "session-guard",
   "displayName": "会话兼容助手",
   "publisher": "ztyawc",
-  "version": "0.2.1",
-  "description": "检查 Responses 历史中的函数调用和自定义工具调用，可按需省略误用 call_id 的可选 id",
+  "version": "0.3.0",
+  "description": "检测跨线路续聊和压缩风险，保护历史推理记录，按需修复工具调用 ID",
   "license": "Apache-2.0",
   "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
   "main": "bin/plugin",
@@ -12,10 +12,14 @@
   "contributes": {
     "middleware": {
       "version": 7,
-      "stages": ["request"],
-      "inputFormats": ["openai"],
-      "outputFormats": ["openai"]
+      "stages": ["http", "request", "attempt", "websocket"],
+      "httpPaths": ["/v1/responses", "/v1/responses/compact"],
+      "websocketErrorCodes": ["invalid_encrypted_content", "item_not_found", "invalid_request_error", "policy_denied"],
+      "inputFormats": ["http", "openai", "websocket"],
+      "outputFormats": ["http", "openai", "websocket"]
     },
+    "observer": { "version": 2 },
+    "scheduler": { "version": 4 },
     "management": { "version": 2 }
   },
   "state": [{
@@ -44,6 +48,13 @@
   "configurationSchema": {
     "type": "object",
     "properties": {
+      "protection": {
+        "type": "string",
+        "title": "跨线路续聊保护",
+        "enum": ["智能保护", "仅检测", "兼容修复"],
+        "default": "智能保护",
+        "description": "智能保护优先保留可用原账号，高风险时暂停转发。仅检测不干预线路。兼容修复可能损失部分推理上下文，只在转发时尝试省略符合条件的旧记录。"
+      },
       "repair": {
         "type": "boolean",
         "title": "自动修复工具调用 ID",

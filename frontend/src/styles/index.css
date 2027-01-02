@@ -47,3 +47,20 @@ td {
 tr:nth-child(even) {
   @apply bg-z-fill-tertiary;
 }
+
+.session {
+  @apply grid min-w-0 grid-cols-1 gap-2.5 rounded-z bg-z-fill-tertiary p-3 wrap-anywhere sm:p-4;
+}
+.grade {
+  @apply rounded-z bg-z-fill-secondary px-2 py-1 text-z-xs font-emphasis text-z-text-secondary;
+}
+.grade[data-risk='高风险'] {
+  @apply bg-z-error-container text-z-error-text;
+}
+.grade[data-risk='需留意'],
+.grade[data-risk='有兼容错误'] {
+  @apply bg-z-warning-container text-z-warning-text;
+}
+.grade[data-risk='暂未发现异常'] {
+  @apply bg-z-success-container text-z-success-text;
+}

@@ -1,6 +1,8 @@
 //! 在模型请求阶段检查 Responses 历史，通过独立管理页提供汇总统计
 
+mod guard;
 mod history;
+mod reason;
 mod stats;
 
 use gateway_plugin_sdk::{
@@ -9,9 +11,11 @@ use gateway_plugin_sdk::{
             ManagementPage, ManagementRegistration, ManagementResource, ManagementResponse,
             ManagementRoute,
         },
-        middleware::MiddlewareTransport,
+        middleware::{MiddlewareMount, MiddlewareTransport},
     },
-    client::{ComposedPlugin, PluginBuilder, RequestCall, TypedReply},
+    client::{
+        ComposedPlugin, MiddlewareCall, MiddlewareResult, PluginBuilder, TypedReply, methods,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +34,8 @@ const STATS: &str = "session-guard/v1/stats";
 struct Config {
     #[serde(default)]
     repair: bool,
+    #[serde(default)]
+    protection: guard::Mode,
 }
 
 // 小请求直接检查；大历史通过共享正文转交工作线程，最多两份同时解析。
@@ -44,7 +50,13 @@ impl Inspector {
         let scope = salt.hash_one(key);
         let large = body.len() >= 128 * 1024;
         let inspect = move || {
-            history::inspect_scoped(&body, repair, |tool, id| salt.hash_one((scope, tool, id)))
+            history::inspect_with_reason(
+                &body,
+                repair,
+                |tool, id| salt.hash_one((scope, tool, id)),
+                &salt,
+                scope,
+            )
         };
         if !large {
             return inspect();
@@ -86,7 +98,7 @@ fn page() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "overview".into(),
             title: "会话兼容助手".into(),
-            description: Some("检查跨中转续聊时的工具调用 ID".into()),
+            description: Some("预警跨线路续聊风险，检查历史工具调用".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -95,7 +107,7 @@ fn page() -> ManagementRegistration {
 }
 
 pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::error::Error>> {
-    let Config { repair } = Config::deserialize(configuration)?;
+    let Config { repair, protection } = Config::deserialize(configuration)?;
     let started = Instant::now();
     let totals = Arc::new(stats::Stats::default());
     let scanner = Arc::new(Inspector {
@@ -103,32 +115,92 @@ pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::erro
         slots: Arc::new(tokio::sync::Semaphore::new(2)),
     });
     let counters = totals.clone();
+    let guard = Arc::new(guard::Guard::new(
+        scanner.salt.clone(),
+        protection,
+        totals.clone(),
+    ));
+    let monitor = guard.clone();
+    let scheduler = guard.clone();
+    let events = guard.clone();
     Ok(PluginBuilder::from_json(MANIFEST)?
-        .middleware(move |mut call: RequestCall| {
+        .on(methods::OBSERVE, move |call| {
+            use gateway_plugin_sdk::call::observation::Event;
+            if let Event::WebSocketResponse(ws) = call.request
+                && ws.payload_included
+                && call.payload.len() <= 65536
+                && matches!(
+                    ws.event_type.as_deref(),
+                    Some("error" | "response.failed") | None
+                )
+            {
+                events.upstream_error(&ws, &call.payload);
+            }
+            async { Ok(TypedReply::new(gateway_plugin_sdk::client::Empty {})) }
+        })?
+        .on(methods::SCHEDULE_ACCOUNT, move |call| {
+            let decision = scheduler.schedule(&call.request);
+            async move { Ok(TypedReply::new(decision)) }
+        })?
+        .middleware(move |call: MiddlewareCall| {
+            let guard = guard.clone();
             let totals = counters.clone();
             let scanner = scanner.clone();
             async move {
+                let mut call = match call {
+                    MiddlewareCall::Http(c) => {
+                        return guard.http(*c).await.map(MiddlewareResult::Http);
+                    }
+                    MiddlewareCall::WebSocket(c) => {
+                        return guard.socket(*c).await.map(MiddlewareResult::WebSocket);
+                    }
+                    MiddlewareCall::Request(c) => *c,
+                    other => return other.forward().await,
+                };
                 let head = &call.request.head;
+                let _lease;
                 if head.protocol == "openai"
                     && head.operation == "generate"
-                    && head.endpoint == "/v1/responses"
+                    && matches!(
+                        head.endpoint.as_str(),
+                        "/v1/responses" | "/v1/responses/compact"
+                    )
                     && !head.body_omitted
                     && head.transport != MiddlewareTransport::Internal
                 {
+                    if head.mount == MiddlewareMount::Attempt {
+                        return guard
+                            .attempt(call, scanner.slots.clone())
+                            .await
+                            .map(MiddlewareResult::Request);
+                    }
                     let start = Instant::now();
+                    let compact = head.endpoint.ends_with("/compact");
                     let mut result = scanner
                         .scan(call.request.body.clone(), &head.client_key_id, repair)
                         .await;
                     if let Some(body) = result.as_mut().and_then(|s| s.body.take()) {
                         call.request.replace_body(body);
                     }
+                    _lease = result.as_mut().and_then(|scan| {
+                        let meta = reason::turn_metadata(
+                            &call.request.head.headers,
+                            scan.metadata.as_ref().unwrap_or(&Value::Null),
+                        );
+                        scan.reasoning.compact |= compact;
+                        guard.begin(&call, std::mem::take(&mut scan.reasoning), meta)
+                    });
                     totals.record(result.as_ref(), start.elapsed());
                     totals.checkpoint(&call.host, false).await;
                 }
-                call.next.run(call.request).await
+                call.next
+                    .run(call.request)
+                    .await
+                    .map(MiddlewareResult::Request)
             }
         })?
         .management(page(), move |call| {
+            let monitor = monitor.clone();
             let totals = totals.clone();
             async move {
                 let (status, data) = if call.request.method == "GET"
@@ -138,6 +210,7 @@ pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::erro
                 {
                     totals.checkpoint(&call.host, true).await;
                     let mut snapshot = totals.view();
+                    snapshot["compatibility"] = monitor.view();
                     snapshot["repair"] = json!(repair);
                     snapshot["uptime"] = json!(started.elapsed().as_secs());
                     (200, snapshot)
@@ -175,6 +248,7 @@ pub fn plugin(configuration: &Value) -> Result<ComposedPlugin, Box<dyn std::erro
 fn rollback_target(payload: &[u8]) -> Option<&'static str> {
     match payload {
         br#"{"confirm":"erase-statistics-for-0.1.0"}"# => Some("0.1.0"),
+        br#"{"confirm":"restore-statistics-for-0.2.1"}"# => Some("0.2.1"),
         br#"{"confirm":"merge-statistics-for-0.2.0"}"# => Some("0.2.0"),
         _ => None,
     }
